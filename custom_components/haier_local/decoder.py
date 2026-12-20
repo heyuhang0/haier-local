@@ -17,7 +17,9 @@ if str(_VENDOR) not in sys.path:
 
 from haier_local_hrdp.device_model import ATTR_BASE, model_for  # noqa: E402
 from haier_local_hrdp.udiscovery import query as _udiscovery_query  # noqa: E402
-from haier_local_hrdp.uss import parse_alarm_frame, read_status  # noqa: E402
+from haier_local_hrdp.uss import parse_alarm_frame  # noqa: E402
+
+from . import session  # noqa: E402
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -56,10 +58,12 @@ def decode_reports(
     The integration and the standalone reader both call this function, so a
     successful reader run exercises the same decode path as setup.
     """
+    # Only status reports carry the class-0501 layout. Decoding the alarm frame
+    # (or any other frame) with the status map places dozens of wrong values.
     decoded = [
         _MODEL.decode(blob, status_cmd=status_cmd, only=only)
         for blob in blobs
-        if len(blob) > 20
+        if len(blob) > 20 and session.is_status_report(blob, status_cmd)
     ]
     state = max(decoded, key=len) if decoded else {}
     if not state:
@@ -88,10 +92,22 @@ class EmptyReportError(RuntimeError):
 
 def read_state_once(host: str, device_id: str, local_key: str) -> dict:
     """One read-only uSS session, decoded with the class 0501 map."""
-    blobs = read_status(host, device_id, local_key, timeout=4.0)
-    if not blobs:
-        raise RuntimeError("no decrypted status report (wrong key or device unreachable)")
-    return decode_reports(blobs)
+    result = session.read_session(host, device_id, local_key, timeout=4.0)
+    if result.queried_after is not None:
+        _LOGGER.info(
+            "Washer pushed no status report within %.1f s; asked for it and got it "
+            "%.2f s after the handshake (frames: %s)",
+            result.queried_after,
+            result.status_after,
+            ", ".join(result.frames),
+        )
+    else:
+        _LOGGER.debug(
+            "Washer status report %.3f s after the handshake (frames: %s)",
+            result.status_after,
+            ", ".join(result.frames),
+        )
+    return decode_reports(result.blobs)
 
 
 def read_state(

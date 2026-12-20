@@ -22,7 +22,7 @@ COMPONENT = PROJECT / "custom_components/haier_local"
 sys.path.insert(0, str(COMPONENT.parent))
 
 from haier_local.decoder import decode_reports  # noqa: E402
-from haier_local_hrdp.uss import read_status  # noqa: E402
+from haier_local.session import read_session  # noqa: E402
 
 
 def main() -> int:
@@ -48,11 +48,13 @@ def main() -> int:
         declared = set(json.loads(Path(args.attributes).read_text()))
 
     print(f"reading {host} ({device_id}) locally...")
-    blobs = read_status(host, device_id, local_key, timeout=4.0)
+    result = read_session(host, device_id, local_key, timeout=4.0)
+    blobs = result.blobs
     print(f"  {len(blobs)} decrypted blob(s): {[len(b) for b in blobs]}")
-    if not blobs:
-        print("no status blobs")
-        return 1
+    print(f"  frames: {', '.join(result.frames)}; status report "
+          f"{result.status_after:.3f} s after the handshake"
+          + ("" if result.queried_after is None
+             else f" (asked with getAllProperty at {result.queried_after:.1f} s)"))
 
     if args.raw_out:
         Path(args.raw_out).write_text(json.dumps({
