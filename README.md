@@ -48,6 +48,11 @@ Restart Home Assistant, then add **Haier Local** from
 The config flow performs UDISCOVERY, identifies the device and validates the
 key with one real status read.
 
+Each poll that fails is retried once after 2 s before the entities go
+unavailable. The retried failure is logged as a warning that includes its
+cause; for a report that decodes to nothing, that is each report's length next
+to the length of a complete report.
+
 ## Obtaining the localKey
 
 The helper needs Python 3.11+ and `cryptography`:

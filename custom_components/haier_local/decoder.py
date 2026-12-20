@@ -4,7 +4,9 @@ No cloud, no Home Assistant types: the coordinator runs this in an executor.
 """
 from __future__ import annotations
 
+import logging
 import sys
+import time
 from pathlib import Path
 
 from .profile import DEVICE
@@ -13,9 +15,18 @@ _VENDOR = Path(__file__).resolve().parent / "vendor"
 if str(_VENDOR) not in sys.path:
     sys.path.insert(0, str(_VENDOR))
 
-from haier_local_hrdp.device_model import model_for  # noqa: E402
+from haier_local_hrdp.device_model import ATTR_BASE, model_for  # noqa: E402
 from haier_local_hrdp.udiscovery import query as _udiscovery_query  # noqa: E402
 from haier_local_hrdp.uss import parse_alarm_frame, read_status  # noqa: E402
+
+_LOGGER = logging.getLogger(__name__)
+
+# One poll in a few hundred returns reports that place no field, and the next
+# poll is fine. A second read inside the same update keeps the entities
+# available through such a blip; a washer that is really gone still fails
+# both reads and goes unavailable.
+READ_ATTEMPTS = 2
+RETRY_DELAY = 2.0
 
 _MODEL = model_for(DEVICE.map_typeid)
 if _MODEL is None:
@@ -52,18 +63,67 @@ def decode_reports(
     ]
     state = max(decoded, key=len) if decoded else {}
     if not state:
-        raise RuntimeError("decrypted report but no class-0501 fields placed")
+        raise EmptyReportError(blobs, status_cmd=status_cmd)
     state["_blob_lengths"] = [len(blob) for blob in blobs]
     state.update(parse_alarms(blobs))
     return state
 
 
-def read_state(host: str, device_id: str, local_key: str) -> dict:
+class EmptyReportError(RuntimeError):
+    """A session decrypted reports, but none of them placed a class-0501 field.
+
+    The message lists each report's length next to the length of a complete
+    report, so the log shows whether the washer sent a short report or a
+    different kind of message.
+    """
+
+    def __init__(self, blobs: list[bytes], *, status_cmd: str = "6D01") -> None:
+        self.blob_lengths = [len(blob) for blob in blobs]
+        self.full_length = _MODEL.extent(status_cmd) * 2 + ATTR_BASE
+        super().__init__(
+            "decrypted report but no class-0501 fields placed "
+            f"(report lengths {self.blob_lengths}, complete report {self.full_length})"
+        )
+
+
+def read_state_once(host: str, device_id: str, local_key: str) -> dict:
     """One read-only uSS session, decoded with the class 0501 map."""
     blobs = read_status(host, device_id, local_key, timeout=4.0)
     if not blobs:
         raise RuntimeError("no decrypted status report (wrong key or device unreachable)")
     return decode_reports(blobs)
+
+
+def read_state(
+    host: str,
+    device_id: str,
+    local_key: str,
+    *,
+    attempts: int = READ_ATTEMPTS,
+    retry_delay: float = RETRY_DELAY,
+    sleep=time.sleep,
+) -> dict:
+    """Read the washer, retrying a failed session before giving up.
+
+    Every failed attempt except the last is logged as a warning with its
+    cause; the last one is raised for the coordinator to report.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return read_state_once(host, device_id, local_key)
+        except Exception as err:  # noqa: BLE001 - any transport/decode failure is retried
+            if attempt >= attempts:
+                raise
+            _LOGGER.warning(
+                "Washer read %d of %d failed, retrying in %.0f s: %s: %s",
+                attempt,
+                attempts,
+                retry_delay,
+                type(err).__name__,
+                err,
+            )
+            sleep(retry_delay)
+    raise RuntimeError("attempts must be at least 1")
 
 
 def parse_alarms(blobs: list[bytes]) -> dict:
